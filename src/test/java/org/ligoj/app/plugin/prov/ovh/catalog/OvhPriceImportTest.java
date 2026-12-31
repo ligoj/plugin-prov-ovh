@@ -12,6 +12,7 @@ import java.io.IOException;
 import java.lang.reflect.InvocationTargetException;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
+import java.util.function.Consumer;
 
 import jakarta.annotation.PostConstruct;
 import jakarta.transaction.Transactional;
@@ -37,6 +38,7 @@ import org.ligoj.app.plugin.prov.QuoteVo;
 import org.ligoj.app.plugin.prov.catalog.AbstractImportCatalogResource;
 import org.ligoj.app.plugin.prov.catalog.ImportCatalogResource;
 import org.ligoj.app.plugin.prov.dao.ProvQuoteRepository;
+import org.ligoj.app.plugin.prov.model.ImportCatalogStatus;
 import org.ligoj.app.plugin.prov.model.ProvLocation;
 import org.ligoj.app.plugin.prov.model.ProvQuote;
 import org.ligoj.app.plugin.prov.model.ProvQuoteInstance;
@@ -56,9 +58,11 @@ import org.ligoj.app.plugin.prov.quote.storage.ProvQuoteStorageResource;
 import org.ligoj.app.plugin.prov.quote.storage.QuoteStorageEditionVo;
 import org.ligoj.app.plugin.prov.quote.storage.QuoteStorageQuery;
 import org.ligoj.app.plugin.prov.quote.support.ProvQuoteSupportResource;
+import org.ligoj.bootstrap.core.security.SecurityHelper;
 import org.ligoj.bootstrap.resource.system.configuration.ConfigurationResource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.core.io.ClassPathResource;
+import org.springframework.security.core.authority.SimpleGrantedAuthority;
 import org.springframework.test.annotation.Rollback;
 import org.springframework.test.context.ContextConfiguration;
 import org.springframework.test.context.junit.jupiter.SpringExtension;
@@ -109,13 +113,38 @@ class OvhPriceImportTest extends AbstractServerTest {
 				StandardCharsets.UTF_8);
 		this.subscription = getSubscription("Jupiter");
 
-		// Mock catalog import helper
-		final var helper = new ImportCatalogResource();
+		// Mock catalog import helper, whose task operations run in the current (test) transaction instead of a
+		// REQUIRES_NEW one, so the uncommitted test data is visible
+		final var helper = new ImportCatalogResource() {
+			@Override
+			public ImportCatalogStatus startTask(final String lockedId, final Consumer<ImportCatalogStatus> initializer) {
+				return startTaskInternal(lockedId, initializer);
+			}
+
+			@Override
+			public ImportCatalogStatus nextStep(final String lockedId, final Consumer<ImportCatalogStatus> stepper) {
+				return nextStepInternal(lockedId, stepper);
+			}
+
+			@Override
+			public ImportCatalogStatus endTask(final String lockedId, final boolean failed) {
+				return endTaskInternal(lockedId, failed, _ -> {
+					// Nothing to do
+				});
+			}
+
+			@Override
+			public ImportCatalogStatus endTask(final String lockedId, final boolean failed,
+					final Consumer<ImportCatalogStatus> finalizer) {
+				return endTaskInternal(lockedId, failed, finalizer);
+			}
+		};
 		applicationContext.getAutowireCapableBeanFactory().autowireBean(helper);
 		this.resource = initCatalog(helper, new OvhPriceImport());
 
 		clearAllCache();
-		initSpringSecurityContext(DEFAULT_USER);
+		// Administrator principal: project visibility is required for the quote checks
+		initSpringSecurityContext(DEFAULT_USER, new SimpleGrantedAuthority(SecurityHelper.ADMIN));
 		resetImportTask();
 
 		final var usage12 = new ProvUsage();
